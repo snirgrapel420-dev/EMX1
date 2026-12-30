@@ -10,7 +10,8 @@ struct Line {
   std::vector<float> b; int w = 0;
   void prepare(int n) { b.assign((size_t)n, 0.f); w = 0; }
   void clear() { std::fill(b.begin(), b.end(), 0.f); }
-  void push(double x) { b[(size_t)w] = (float)x; if (++w >= (int)b.size()) w = 0; }
+  void push(double x) { // 16-bit external SRAM (INFERRED word format)
+    b[(size_t)w] = (float)(std::nearbyint(std::clamp(x, -4.0, 4.0) * 8192.0) / 8192.0); if (++w >= (int)b.size()) w = 0; }
   double read(double d) const {
     int n = (int)b.size(); d = std::clamp(d, 1.0, (double)n - 2);
     double rp = w - d; if (rp < 0) rp += n;
@@ -38,10 +39,10 @@ public:
     const double inL = L, inR = R, m = 0.5 * (L + R), A = a / 127.0, B = b / 127.0;
     switch (type) {
       case Reverb:     reverb(m, A, B, L, R); break;
-      case BpmDelay:   crossDelay(beatsToSamples(map::delayBeats(a), bpm), B, inL, inR, L, R); break;
+      case BpmDelay:   crossDelay(beatsToSamples(map::delayBeats(a), bpm, 1.48), B, inL, inR, L, R); break;
       case ShortDelay: crossDelay(sr * (0.001 + 0.25 * A * A), B, inL, inR, L, R); break;
       case ModDelay: {
-        double target = beatsToSamples(map::delayBeats(a), bpm); glide(target);
+        double target = beatsToSamples(map::delayBeats(a), bpm, 2.9); glide(target);
         lfo = wrap(lfo + 0.6 / sr);
         double y = l.read(dt + sr * 0.003 * (1.0 + sine(lfo)));
         l.push(m + y * 0.85 * B); L = inL + y * B; R = inR + y * B; } break;
@@ -100,9 +101,9 @@ private:
   int current = -1, gpos = 0;
   Line l, r, fdn[8]; std::vector<float> grain; Svf svf[4]; double ap[12] = {}, damp[8] = {};
 
-  double beatsToSamples(double beats, double bpm) const {
+  double beatsToSamples(double beats, double bpm, double maxSeconds) const {
     double s = beats * 60.0 / std::max(bpm, 20.0);
-    while (s > 2.9) s *= 0.5;          // manual: unavailable times are halved/doubled
+    while (s > maxSeconds) s *= 0.5;          // manual: unavailable times are halved/doubled
     while (s < 0.002) s *= 2.0;
     return s * sr;
   }
@@ -161,13 +162,12 @@ private:
   }
 };
 
-// Routing: FxChain 0 parallel, 1 1>2, 2 2>3, 3 1>2>3, 4 1>3
+// Routing: FxChain 0 parallel, 1 1>2, 2 2>3, 3 1>2>3 (two panel LEDs)
 struct FxRack {
   Effect fx[3];
   static bool linked(int chain, int from, int to) {
     if (from == 0 && to == 1) return chain == 1 || chain == 3;
     if (from == 1 && to == 2) return chain == 2 || chain == 3;
-    if (from == 0 && to == 2) return chain == 4;
     return false;
   }
   void prepare(double sr) { for (auto& f : fx) f.prepare(sr); }

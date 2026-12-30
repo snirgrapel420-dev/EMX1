@@ -5,7 +5,8 @@ Levels: CONFIRMED (Korg manual), OBSERVED (measured on hardware: **none so far**
 ## Sources
 - M: KORG EMX-1 Owner's Manual, https://cdn.korg.com/us/support/download/files/e2eb4fe383a49b45cc7a4b5e593d5b10.pdf (read as extracted text; block diagrams were not visually inspected)
 - R: Sound On Sound review, https://www.soundonsound.com/reviews/korg-electribe-emx1
-- Not done: service manual, schematics, teardown, DSP papers, MS2000/Z1 comparison, hardware recordings.
+- S: Korg EMX1 service manual, 4th ed., drawings and parts list (pages 2-11, 20-24 viewed).
+- Not done: teardown, DSP papers, MS2000/Z1 comparison, hardware recordings.
 
 ## Findings
 | Topic | Finding | Level | Implementation | Open |
@@ -29,16 +30,22 @@ Levels: CONFIRMED (Korg manual), OBSERVED (measured on hardware: **none so far**
 | SMOOTH / TRIG HOLD | settings of **motion sequences**, not of the LFO | CONFIRMED | not implemented: motion sequencing is out of scope | |
 | FX groups | stereo / mono-mix / stereo-cross | CONFIRMED | per algorithm | exact cross paths (diagrams) |
 | FX assignment | each part sends to one processor, chosen by FX Select | CONFIRMED | same | |
-| FX chain | FX CHAIN key cycles connections | CONFIRMED | parallel, 1>2, 2>3, 1>2>3, 1>3 (INFERRED) | real list |
+| FX chain | FX CHAIN key cycles connections | CONFIRMED | parallel, 1>2, 2>3, 1>2>3 (two LEDs FX_CHAIN1/2 on drawing A30539, INFERRED) | real list |
 | Grain Shifter | interval table in steps; slice shortens with speed | CONFIRMED table | exact table; slice 120..10 ms (INFERRED) | slice length |
 | Compressor | detector uses louder of L/R | CONFIRMED | linked detector | curve, ratio |
 | Other FX | parameter names and ranges | CONFIRMED | textbook algorithms, reverb = 8-line FDN | all voicing UNKNOWN |
-| Valve Force | analog tube stage | CONFIRMED | two asymmetric stages (INFERRED voicing) | no circuit data |
+| Tube stage (S) | per channel one 12AX7 long-tailed pair, -9 V rail, 3.3k/330k op-amp load network, gain pot before, master volume after | CONFIRMED (drawings) | static solve of the network, Koren 12AX7, at 88.2 kHz | tail current ASSUMED 0.5 mA; Koren not fitted at 9 V; grid current shape ASSUMED |
+| Tube Gain pot | 50k linear, 10k..60k over 33k | INFERRED (parts list by elimination) | as such | |
+| Audio rate (S) | 44.1 kHz, codec AK4527B 24-bit | CONFIRMED | core runs at 44.1 kHz, resampled to host | |
+| Audio input (S) | mono on EMX-1 | CONFIRMED | summed to mono | mic/line gain switch not modelled |
+| DSP (S) | uPD77213 at 120 MHz, external SRAM | CONFIRMED | none: its program is not in the manual | all oscillator/filter/FX code unknown |
+| Delay memory (S) | 16-bit SRAM, about 128k words | INFERRED | delay lines quantised to 16 bit, stereo delays capped at 1.48 s | word format, sharing between processors |
+| DSP frame (S) | block diagram notes 50 samples = 1.1 ms | observed on drawing | not used | whether control values step at this rate |
 
 All curves not anchored above are in `Source/dsp/Mapping.h` or next to the algorithm, and are guesses until measured.
 
 ## Engine choices and known limits
-- Voice runs at 2x rate with polyBLEP; triangle, FM, PM and waveshaping can still alias. FX and Valve run at 1x.
+- Voice runs at 2x rate with polyBLEP; triangle, FM, PM and waveshaping can still alias. FX run at 1x of 44.1 kHz. At host rates other than 44.1 kHz a 16-tap resampler adds a small delay.
 - `Voices` 2..8 (polyphony) is an addition; 1 is the authentic behaviour of one synth part.
 - Smoothed: Edit 1/2, cutoff, resonance, drive, level, output. Other parameters can step.
 - MIDI Learn writes parameters from the audio thread through the host API.
@@ -52,7 +59,7 @@ All curves not anchored above are in `Source/dsp/Mapping.h` or next to the algor
 | Filter + Drive | manual only | yes | yes | no |
 | EG + modulation | manual only | yes | yes | no |
 | 16 FX, 3 processors, routing | manual only | yes | yes (behaviour, not sound) | no |
-| Valve stage | no | voicing only | smoke test | no |
+| Tube stage | service manual | circuit model | yes | no |
 | VST3 + UI | n/a | yes | processor test; not tried in a DAW | n/a |
 
 ## Hardware capture plan (next step toward accuracy)

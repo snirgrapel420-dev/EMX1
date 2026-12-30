@@ -19,11 +19,11 @@ namespace emx {
  X(Level,     "Level",        0,127,100)  X(Pan,       "Pan",        -63, 63, 0)   \
  X(Voices,    "Voices",       1,  8, 1)                                            \
  X(FxSend,    "FX Send",      0,  1, 0)   X(FxSelect,  "FX Select",    0,  2, 0)   \
- X(FxChain,   "FX Chain",     0,  4, 0)                                            \
+ X(FxChain,   "FX Chain",     0,  3, 0)                                            \
  X(Fx1On,  "FX1 On",0,1,1) X(Fx1Type,"FX1 Type",0,15,0) X(Fx1A,"FX1 Edit 1",0,127,64) X(Fx1B,"FX1 Edit 2",0,127,64) \
  X(Fx2On,  "FX2 On",0,1,1) X(Fx2Type,"FX2 Type",0,15,1) X(Fx2A,"FX2 Edit 1",0,127,64) X(Fx2B,"FX2 Edit 2",0,127,64) \
  X(Fx3On,  "FX3 On",0,1,1) X(Fx3Type,"FX3 Type",0,15,5) X(Fx3A,"FX3 Edit 1",0,127,40) X(Fx3B,"FX3 Edit 2",0,127,64) \
- X(ValveOn,"Valve On",0,1,0) X(TubeGain,"Tube Gain",0,127,0) X(OutLevel,"Output Level",0,127,100)
+ X(ValveOn,"Valve On",0,1,1) X(TubeGain,"Tube Gain",0,127,0) X(OutLevel,"Output Level",0,127,100)
 
 enum ParamId {
 #define X(id,n,lo,hi,d) p##id,

@@ -2,6 +2,7 @@
 #pragma once
 #include "Params.h"
 #include "Effects.h"
+#include "Valve.h"
 #include <cstring>
 
 namespace emx {
@@ -41,11 +42,23 @@ public:
   static constexpr int kMaxVoices = 8;
   Patch patch; PcmBank pcm;
 
-  void prepare(double sampleRate) {
-    sr = sampleRate; rack.prepare(sr); hbL.design(); hbR.design();
+  static constexpr double kCoreRate = 44100.0;   // 22.5792 MHz crystal / 512
+  void prepare(double hostRate) {
+    host = hostRate; sr = kCoreRate; direct = std::abs(host - sr) < 0.5;
+    rack.prepare(sr); hbL.design(); hbR.design();
+    for (auto* h : {&upL, &upR, &downL, &downR}) { *h = Halfband(); h->design(); }
     for (auto& v : voices) v = Voice();
     smooth = 1.0 - std::exp(-1.0 / (0.004 * sr));
-    first = true; dcL = dcR = dxL = dxR = 0;
+    first = true; triode.build(); tubeL = tubeR = TubeChannel();
+    const double fc = 0.45 * std::min(1.0, host / sr) * 2.0;     // resampler cutoff, x Nyquist of the core
+    for (int p = 0; p <= kPhases; ++p) { double sum = 0;
+      for (int i = 0; i < kTaps; ++i) { double x = i - (kTaps/2 - 1) - (double)p / kPhases;
+        double sinc = std::abs(x) < 1e-9 ? fc : std::sin(kPi * fc * x) / (kPi * x);
+        double win = 0.5 + 0.5 * std::cos(2.0 * kPi * x / kTaps);
+        sinc *= win; fir[p][i] = sinc; sum += sinc; }
+      for (int i = 0; i < kTaps; ++i) fir[p][i] /= sum; }
+    for (int i = 0; i < kRing; ++i) ringL[i] = ringR[i] = ringIn[i] = 0;
+    made = 0; readPos = 0; inCount = 0;
   }
   void noteOn(int note, float velocity) {
     const int n = patch[pVoices];
@@ -76,34 +89,46 @@ public:
   void allNotesOff() { nHeld = 0; for (auto& v : voices) v.gate = false; }
   double lastLfo() const { return lfoView; }
 
-  // inL/inR may be null. Buffers may alias.
+  // inL/inR may be null. Buffers may alias. The DSP runs at 44.1 kHz and is resampled to the host.
   void process(const float* inL, const float* inR, float* outL, float* outR, int n, double bpm) {
-    const Patch p = patch; const double osr = 2.0 * sr;
+    const Patch p = patch;
     for (int s = 0; s < n; ++s) {
-      const double ext = 0.5 * ((inL ? inL[s] : 0.f) + (inR ? inR[s] : 0.f));
-      glide(p);
-      for (int os = 0; os < 2; ++os) {
-        double L = 0, R = 0;
-        for (auto& v : voices) if (v.active()) voice(v, p, ext, bpm, osr, L, R);
-        hbL.push(L); hbR.push(R);
+      const float ext = 0.5f * ((inL ? inL[s] : 0.f) + (inR ? inR[s] : 0.f));   // hardware input is mono
+      double L = 0, R = 0;
+      if (direct) core(p, ext, bpm, L, R);
+      else {
+        ringIn[inCount++ & (kRing - 1)] = ext;
+        const long long i0 = (long long)readPos;
+        while (made <= i0 + kTaps/2) {
+          const double t = std::max(0.0, made * host / sr - 32.0);              // input latency
+          const long long j = (long long)t; const double f = t - j;
+          const double x = ringIn[j & (kRing-1)] * (1 - f) + ringIn[(j+1) & (kRing-1)] * f;
+          double cl, cr; core(p, x, bpm, cl, cr);
+          ringL[made & (kRing-1)] = (float)cl; ringR[made & (kRing-1)] = (float)cr; ++made;
+        }
+        const double ph = (readPos - i0) * kPhases; const int k = (int)ph; const double w = ph - k;
+        for (int i = 0; i < kTaps; ++i) {
+          const long long at = i0 - (kTaps/2 - 1) + i; if (at < 0) continue;
+          const double c = fir[k][i] * (1 - w) + fir[k+1][i] * w;
+          L += c * ringL[at & (kRing-1)]; R += c * ringR[at & (kRing-1)];
+        }
+        readPos += sr / host;
       }
-      double L = hbL.out(), R = hbR.out(), oL = 0, oR = 0;
-      double sL = 0, sR = 0;
-      if (p[pFxSend]) { sL = L; sR = R; } else { oL = L; oR = R; }
-      rack.process(p, bpm, sL, sR, oL, oR);
-      if (p[pValveOn]) { oL = valve(oL, dxL, dcL); oR = valve(oR, dxR, dcR); }
-      oL *= sm[5]; oR *= sm[5];
-      if (!std::isfinite(oL) || !std::isfinite(oR)) { oL = oR = 0; rack.prepare_reset(); }
-      outL[s] = (float)std::clamp(oL, -4.0, 4.0); outR[s] = (float)std::clamp(oR, -4.0, 4.0);
+      outL[s] = (float)L; outR[s] = (float)R;
     }
   }
 private:
-  double sr = 48000, smooth = 0.01, dcL = 0, dcR = 0, dxL = 0, dxR = 0, lfoView = 0;
+  double sr = 48000, smooth = 0.01, lfoView = 0;
+  TriodeTable triode; TubeChannel tubeL, tubeR;
   double sm[7] = {}; bool first = true; uint64_t clock = 0;
   int held[16] = {}, nHeld = 0;
   Voice voices[kMaxVoices];
   struct Rack : FxRack { void prepare_reset() { for (auto& f : fx) f.reset(); } } rack;
-  Halfband hbL, hbR;
+  Halfband hbL, hbR, upL, upR, downL, downR;
+  static constexpr int kTaps = 16, kPhases = 256, kRing = 256;
+  double host = 48000, readPos = 0, fir[kPhases + 1][kTaps] = {};
+  float ringL[kRing] = {}, ringR[kRing] = {}, ringIn[kRing] = {};
+  long long made = 0, inCount = 0; bool direct = false;
 
   void pushHeld(int n) { popHeld(n); if (nHeld == 16) popHeld(held[0]); held[nHeld++] = n; }
   void popHeld(int n) { for (int i = 0; i < nHeld; ++i) if (held[i] == n) {
@@ -113,6 +138,27 @@ private:
                           (double)p[pDrive], std::pow(p[pOutLevel] / 100.0, 2), p[pLevel] / 127.0 };
     for (int i = 0; i < 7; ++i) sm[i] = first ? t[i] : sm[i] + smooth * (t[i] - sm[i]);
     first = false;
+  }
+  void core(const Patch& p, double ext, double bpm, double& outL, double& outR) {
+    const double osr = 2.0 * sr;
+    glide(p);
+    for (int os = 0; os < 2; ++os) {
+      double L = 0, R = 0;
+      for (auto& v : voices) if (v.active()) voice(v, p, ext, bpm, osr, L, R);
+      hbL.push(L); hbR.push(R);
+    }
+    double L = hbL.out(), R = hbR.out(), oL = 0, oR = 0, sL = 0, sR = 0;
+    if (p[pFxSend]) { sL = L; sR = R; } else { oL = L; oR = R; }
+    rack.process(p, bpm, sL, sR, oL, oR);
+    if (p[pValveOn]) { const double k = p[pTubeGain] / 127.0;
+      oL = tube(tubeL, upL, downL, oL, k); oR = tube(tubeR, upR, downR, oR, k); }
+    oL *= sm[5]; oR *= sm[5];                             // master volume sits after the tubes
+    if (!std::isfinite(oL) || !std::isfinite(oR)) { oL = oR = 0; rack.prepare_reset(); }
+    outL = std::clamp(oL, -4.0, 4.0); outR = std::clamp(oR, -4.0, 4.0);
+  }
+  double tube(TubeChannel& c, Halfband& up, Halfband& down, double x, double knob) {
+    for (int i = 0; i < 2; ++i) { up.push(i == 0 ? 2.0 * x : 0.0); down.push(c.process(triode, up.out(), knob, 2.0 * sr)); }
+    return down.out();
   }
   void voice(Voice& v, const Patch& p, double ext, double bpm, double osr, double& L, double& R) {
     double hz = p[pModSync] ? (bpm / 60.0) / map::lfoSyncBeats(p[pModSpeed]) : map::lfoHz(p[pModSpeed]);
@@ -148,14 +194,6 @@ private:
     double pan = p[pPan] / 63.0; if (dest == 2) pan = std::clamp(pan + mod, -1.0, 1.0);
     double a = (pan + 1.0) * kPi * 0.25;
     L += y * g * std::cos(a) * 1.414; R += y * g * std::sin(a) * 1.414;
-  }
-  // Two cascaded asymmetric triode-like stages. A voicing, NOT a measured circuit.
-  double valve(double x, double& x1, double& y1) {
-    double k = patch[pTubeGain] / 127.0, drive = 1.0 + 12.0 * k * k;
-    auto tube = [](double u, double bias) { auto f = [](double z) { return z >= 0 ? std::tanh(z) : z / std::sqrt(1.0 + 0.6 * z * z); };
-      double s = 1.0 - std::pow(std::tanh(bias), 2); return (f(u + bias) - f(bias)) / s; };
-    double y = tube(tube(x * drive * 0.7, 0.25), -0.15) / std::pow(drive, 0.6) / 0.7;
-    double out = y - x1 + 0.9995 * y1; x1 = y; y1 = out; return out;
   }
 };
 }

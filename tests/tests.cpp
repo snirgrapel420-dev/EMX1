@@ -98,15 +98,30 @@ int main() {
     CHECK(finite(o.l) && rms(o.l) > 0.001 && diff(o.l, dry.l) + diff(o.r, dry.r) > 0.001, "fx " + std::to_string(t+1) + " slot " + std::to_string(slot+1));
     for (int v : {0, 127}) { p[b+2] = v; p[b+3] = v; auto x = run(p, 48000, 0.4); CHECK(finite(x.l) && rms(x.l) < 3.0, "fx extreme " + std::to_string(t+1)); } }
   // routing: which processors the signal passes, independent of algorithms
-  { const bool want[5][3] = {{0,0,0},{1,0,0},{0,1,0},{1,1,0},{0,0,0}}; (void)want;
-    CHECK(FxRack::linked(3,0,1) && FxRack::linked(3,1,2) && !FxRack::linked(3,0,2), "chain 1>2>3");
+  {     CHECK(FxRack::linked(3,0,1) && FxRack::linked(3,1,2) && !FxRack::linked(3,0,2), "chain 1>2>3");
     CHECK(!FxRack::linked(0,0,1) && !FxRack::linked(0,1,2), "parallel");
     Patch p; p[pFxSend] = 1; p[pFx1Type] = Lpf; p[pFx1A] = 127; p[pFx2Type] = Decimator; p[pFx2A] = 127; p[pFx2B] = 127;
     auto a = run(p); p[pFxChain] = 1; CHECK(diff(a.l, run(p).l) > 0.01, "chaining changes path"); }
   { Effect c; c.prepare(48000); double l = 0, rr = 0;
     for (int i = 0; i < 48000; ++i) { l = 0.9 * std::sin(i * 0.05); rr = 0.05 * std::sin(i * 0.05); c.process(Compressor, 127, 0, 120, l, rr); }
     CHECK(std::abs(l / rr - 18.0) < 0.01, "compressor gain linked L/R"); }
-  { Patch p; p[pValveOn] = 1; p[pTubeGain] = 127; auto o = run(p); CHECK(finite(o.l) && diff(o.l, run(Patch()).l) > 0.01, "valve"); }
+  { Patch p; p[pTubeGain] = 127; auto o = run(p); CHECK(finite(o.l) && diff(o.l, run(Patch()).l) > 0.01, "valve"); }
+  { auto t = std::make_unique<TriodeTable>(); t->build();
+    std::printf("tube pair small-signal gain %.1f\n", t->gain);
+    CHECK(t->gain > 5 && t->gain < 100, "tube gain plausible");
+    bool mono = true; for (int i = 1; i < TriodeTable::N; ++i) mono = mono && t->out[i] <= t->out[i-1] + 1e-6;
+    CHECK(mono, "transfer curve monotonic");
+    auto h = [&](double amp, double knob, double f) { TubeChannel c; Buf o(96000);
+      for (int i = 0; i < 96000; ++i) o[(size_t)i] = (float)c.process(*t, amp * std::sin(2*kPi*500*i/48000.0), knob, 48000);
+      return tone(Buf(o.begin() + 48000, o.end()), f, 48000); };
+    CHECK(std::abs(h(0.02, 0, 500) - 0.02) < 0.002, "unity for small signals at minimum");
+    CHECK(h(0.02, 1, 500) / h(0.02, 0, 500) > 4, "knob raises level");
+    { TubeChannel c; CHECK(c.process(*t, 0.1, 0, 48000) > 0, "stage does not invert overall"); }
+    for (double host : {44100.0, 48000.0, 96000.0}) { auto o = run(osc(1, 18, 0, 0), host, 1.0, 69);
+      CHECK(std::abs(tone(o.l, 440, host) / tone(run(osc(1,18,0,0), 44100, 1.0, 69).l, 440, 44100) - 1) < 0.02, "pitch and level survive resampling"); }
+    auto thd = [&](double k) { return std::hypot(h(0.5, k, 1000), h(0.5, k, 1500)) / h(0.5, k, 500); };
+    std::printf("tube distortion at -6 dBFS: min %.3f max %.3f\n", thd(0), thd(1));
+    CHECK(thd(1) > thd(0) && thd(1) > 0.05, "distortion rises with gain"); }
   { Patch p; p[pVoices] = 8; auto o = run(p); CHECK(finite(o.l) && rms(o.l) > 0.01, "poly mode"); }
   CHECK(allocs == 0, "no allocation in audio callback: " + std::to_string(allocs));
   std::printf("%d/%d checks passed\n", total - fails, total);

@@ -324,7 +324,7 @@ struct Panel : juce::Component {
       add(type[n] + 1, C::Knob, "EDIT 1", {x + 28, 534, 110, 86}); add(type[n] + 2, C::Knob, "EDIT 2", {x + 168, 534, 110, 86}); }
     add(pFxSend, C::Switch, "FX SEND", {958,484,120,36});
     add(pFxSelect, C::Menu, "SEND TO", {958,522,120,46}, {"FX 1","FX 2","FX 3"});
-    add(pFxChain, C::Menu, "CHAIN", {958,570,120,46}, {"Parallel","1 > 2","2 > 3","1 > 2 > 3","1 > 3"});
+    add(pFxChain, C::Menu, "CHAIN", {958,570,120,46}, {"Parallel","1 > 2","2 > 3","1 > 2 > 3"});
     views.setBounds(16, 632, 1068, 128); addAndMakeVisible(views);
     save.setBounds(880, 24, 100, 34); load.setBounds(988, 24, 100, 34); pcm.setBounds(748, 24, 124, 34);
     addAndMakeVisible(save); addAndMakeVisible(load); addChildComponent(pcm);
