@@ -44,8 +44,17 @@ Levels: CONFIRMED (Korg manual), OBSERVED (measured on hardware: **none so far**
 
 All curves not anchored above are in `Source/dsp/Mapping.h` or next to the algorithm, and are guesses until measured.
 
+## Glide and the trance additions
+| Item | Level | Note |
+|---|---|---|
+| GLIDE 0..127, legato notes only, time follows tempo (M, part common parameters) | CONFIRMED | curve and maximum (2 beats) INFERRED |
+| Attack, Release, Stereo Width, Sub Osc, 24 dB, Pump | ADDITIONS | not on the EMX-1; all neutral at default |
+| Step sequencer, scale lock, pattern generator, MIDI export | ADDITIONS | rule-based: fixed progressions, rhythm cells, motif repetition; not the EMX-1 sequencer |
+| Factory presets | ADDITIONS | new sounds, not Korg's; checked for level and range only, not by ear |
+
 ## Engine choices and known limits
 - Voice runs at 2x rate with polyBLEP; triangle, FM, PM and waveshaping can still alias. FX run at 1x of 44.1 kHz. At host rates other than 44.1 kHz a 16-tap resampler adds a small delay.
+- Sequencer: one pattern per plugin instance (use several instances for several parts), up to 4 bars, 16th grid.
 - `Voices` 2..8 (polyphony) is an addition; 1 is the authentic behaviour of one synth part.
 - Smoothed: Edit 1/2, cutoff, resonance, drive, level, output. Other parameters can step.
 - MIDI Learn writes parameters from the audio thread through the host API.

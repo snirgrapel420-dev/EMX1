@@ -33,5 +33,19 @@ int main(int argc, char** argv) {
   if (argc > 1) { auto img = ed->createComponentSnapshot(ed->getLocalBounds()); juce::File f(argv[1]); f.deleteFile();
     juce::FileOutputStream os(f); juce::PNGImageFormat().writeImageToStream(img, os); }
   CHECK(a.raw[pEdit2]->load() == 0.0f, "editor does not overwrite parameters");
+  ed.reset();
+  // sequencer through the real processor, presets and pattern persistence
+  a.applyPreset(0); set(a, pSeqOn, 1); set(a, pSeqMode, 2); m.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+  float pk = 0; for (int i = 0; i < 4; ++i) pk = std::max(pk, block(a, m)); CHECK(pk > 0.05f, "free-run sequencer sounds");
+  set(a, pSeqOn, 0); m.addEvent(juce::MidiMessage::allNotesOff(1), 0); for (int i = 0; i < 40; ++i) block(a, m);
+  a.setPattern(gen::generate(gen::Acid, 4, 2, 2, 99)); juce::MemoryBlock st; a.getStateInformation(st);
+  EmxProcessor c2; c2.setStateInformation(st.getData(), (int)st.getSize());
+  CHECK(c2.patternText() == a.patternText() && c2.preset == 0, "pattern and preset persist");
+  auto mid = juce::File::createTempFile("mid"); CHECK(a.exportMidi(mid), "MIDI export writes");
+  { juce::FileInputStream in(mid); juce::MidiFile f; CHECK(f.readFrom(in) && f.getNumTracks() == 1 && f.getTrack(0)->getNumEvents() > 8, "MIDI file has notes"); }
+  if (argc > 2) { a.applyPreset(0); a.setPattern(gen::generate(gen::Lead, 9, 0, 4, 5));
+    std::unique_ptr<juce::AudioProcessorEditor> e2(a.createEditor()); auto shot = [&](const char* path) { auto img = e2->createComponentSnapshot(e2->getLocalBounds());
+      juce::File f(path); f.deleteFile(); juce::FileOutputStream os(f); juce::PNGImageFormat().writeImageToStream(img, os); };
+    shot(argv[1]); static_cast<EmxEditor*>(e2.get())->showSequencer(); shot(argv[2]); }
   return fails ? 1 : 0;
 }

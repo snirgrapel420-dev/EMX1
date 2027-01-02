@@ -3,6 +3,7 @@
 #include "Params.h"
 #include "Effects.h"
 #include "Valve.h"
+#include "Sequencer.h"
 #include <cstring>
 
 namespace emx {
@@ -21,9 +22,13 @@ struct Lfo {
 };
 
 struct Voice {
-  Oscillator osc; Svf filt; Lfo lfo;
+  Oscillator osc; Svf filt, filt2, filtS, filtS2; Lfo lfo; double pitch = -1, subPh = 0, metalPh = 0, dcX = 0, dcY = 0; Comb ring;
   int note = -1; bool gate = false; double vel = 1, eg = 0, amp = 0, ampEg = 1; uint64_t age = 0;
-  void start() { osc.trigger(); filt.reset(); lfo.trigger(); eg = 1; ampEg = 1; }
+  void start(bool spread) {
+    if (amp < 0.01) { osc.trigger(); if (spread) osc.spreadPhases(); filt.reset(); filt2.reset(); filtS.reset(); filtS2.reset(); ring.reset(); subPh = metalPh = dcX = dcY = 0; amp = 0; }
+    lfo.trigger(); eg = 1; ampEg = 1; rising = true; env = amp;
+  }
+  bool rising = false; double env = 0;
   bool active() const { return gate || amp > 1e-4; }
 };
 
@@ -40,7 +45,21 @@ struct Halfband {
 class Engine {
 public:
   static constexpr int kMaxVoices = 8;
-  Patch patch; PcmBank pcm;
+  Patch patch; PcmBank pcm; Pattern pattern;
+
+  // Call once per block, before process().
+  void setTransport(bool playing, double ppq) { hostPlaying = playing; if (playing) beat = ppq; }
+  int currentStep() const { return seqStep; }
+  // MIDI from the host. With the sequencer on, keys transpose it (C4 = as written).
+  void keyOn(int note, float vel) {
+    if (!patch[pSeqOn]) { noteOn(locked(note), vel); noteMap[note & 127] = locked(note); return; }
+    removeKey(note); if (nKeys < 16) keys[nKeys++] = note;
+    if (nKeys == 1 && patch[pSeqMode] == 0 && !hostPlaying) { beat = 0; seqStep = -1; }
+  }
+  void keyOff(int note) {
+    removeKey(note);
+    if (noteMap[note & 127] >= 0) { noteOff(noteMap[note & 127]); noteMap[note & 127] = -1; }
+  }
 
   static constexpr double kCoreRate = 44100.0;   // 22.5792 MHz crystal / 512
   void prepare(double hostRate) {
@@ -58,7 +77,7 @@ public:
         sinc *= win; fir[p][i] = sinc; sum += sinc; }
       for (int i = 0; i < kTaps; ++i) fir[p][i] /= sum; }
     for (int i = 0; i < kRing; ++i) ringL[i] = ringR[i] = ringIn[i] = 0;
-    made = 0; readPos = 0; inCount = 0;
+    made = 0; readPos = 0; inCount = 0; beat = 0; seqStep = -1; allNotesOff();
   }
   void noteOn(int note, float velocity) {
     const int n = patch[pVoices];
@@ -67,14 +86,14 @@ public:
       pushHeld(note);
       bool legato = v.gate;
       v.note = note; v.gate = true; v.vel = velocity;
-      if (!legato) v.start();
+      if (!legato) { v.start(patch[pWidth] > 0); v.pitch = note; }
       return;
     }
     Voice* best = &voices[0];
     for (int i = 0; i < n; ++i) { Voice& v = voices[i];
       if (!v.active()) { best = &v; break; }
       if (v.age < best->age) best = &v; }
-    best->note = note; best->gate = true; best->vel = velocity; best->age = ++clock; best->start();
+    best->note = note; best->gate = true; best->vel = velocity; best->age = ++clock; best->pitch = note; best->start(patch[pWidth] > 0);
   }
   void noteOff(int note) {
     if (patch[pVoices] == 1) {
@@ -86,7 +105,7 @@ public:
     }
     for (auto& v : voices) if (v.note == note) v.gate = false;
   }
-  void allNotesOff() { nHeld = 0; for (auto& v : voices) v.gate = false; }
+  void allNotesOff() { nHeld = 0; nKeys = 0; nSeq = 0; for (auto& m : noteMap) m = -1; for (auto& v : voices) v.gate = false; }
   double lastLfo() const { return lfoView; }
 
   // inL/inR may be null. Buffers may alias. The DSP runs at 44.1 kHz and is resampled to the host.
@@ -118,6 +137,36 @@ public:
     }
   }
 private:
+  double beat = 0, offAt = 0; bool hostPlaying = false, slideOut = false;
+  int keys[16] = {}, nKeys = 0, seqNote[4] = {}, nSeq = 0, seqStep = -1;
+  std::array<int, 128> noteMap = [] { std::array<int, 128> a; a.fill(-1); return a; }();
+  void removeKey(int n) { for (int i = 0; i < nKeys; ++i) if (keys[i] == n) { for (int j = i; j < nKeys-1; ++j) keys[j] = keys[j+1]; --nKeys; return; } }
+  int locked(int note) const { return patch[pKeyLock] ? scale::snap(note, patch[pSeqRoot], patch[pSeqScale]) : note; }
+  void releaseSeq() { for (int i = 0; i < nSeq; ++i) noteOff(seqNote[i]); nSeq = 0; }
+  void sequence(const Patch& p, double bpm) {
+    const int mode = p[pSeqMode];          // 0: while a key is held, 1: follow the DAW, 2: free run
+    const bool run = p[pSeqOn] && (mode == 0 ? nKeys > 0 : mode == 1 ? hostPlaying : true);
+    if (!run) { releaseSeq(); seqStep = -1; }
+    else {
+      if (nSeq && beat >= offAt) releaseSeq();
+      const long long abs = (long long)std::floor(beat * 4.0 + 1e-9);
+      const int len = std::clamp(pattern.length, 1, Pattern::kMax), idx = (int)(((abs % len) + len) % len);
+      if (idx != seqStep) {
+        seqStep = idx; const Step& st = pattern.step[idx];
+        if (st.n > 0) {
+          const int shift = nKeys > 0 ? keys[nKeys - 1] - 60 : 0;
+          int next[4]; const int nn = std::min<int>(st.n, patch[pVoices] > 1 ? 4 : 1);
+          for (int i = 0; i < nn; ++i) { int x = std::clamp(st.note[i] + shift, 0, 127);
+            next[i] = p[pKeyLock] ? scale::snap(x, p[pSeqRoot], p[pSeqScale]) : x; }
+          const bool tie = slideOut && patch[pVoices] == 1 && nSeq == 1 && next[0] != seqNote[0];
+          if (tie) { noteOn(next[0], st.vel / 127.f); noteOff(seqNote[0]); }
+          else { releaseSeq(); for (int i = 0; i < nn; ++i) noteOn(next[i], st.vel / 127.f); }
+          for (int i = 0; i < nn; ++i) seqNote[i] = next[i];
+          nSeq = nn; slideOut = st.slide; offAt = abs * 0.25 + st.dur * 0.0025;
+        }
+      }
+    }
+  }
   double sr = 48000, smooth = 0.01, lfoView = 0;
   TriodeTable triode; TubeChannel tubeL, tubeR;
   double sm[7] = {}; bool first = true; uint64_t clock = 0;
@@ -126,6 +175,7 @@ private:
   struct Rack : FxRack { void prepare_reset() { for (auto& f : fx) f.reset(); } } rack;
   Halfband hbL, hbR, upL, upR, downL, downR;
   static constexpr int kTaps = 16, kPhases = 256, kRing = 256;
+  double pumpGain = 1, low[2] = {};
   double host = 48000, readPos = 0, fir[kPhases + 1][kTaps] = {};
   float ringL[kRing] = {}, ringR[kRing] = {}, ringIn[kRing] = {};
   long long made = 0, inCount = 0; bool direct = false;
@@ -142,6 +192,7 @@ private:
   void core(const Patch& p, double ext, double bpm, double& outL, double& outR) {
     const double osr = 2.0 * sr;
     glide(p);
+    sequence(p, bpm);
     for (int os = 0; os < 2; ++os) {
       double L = 0, R = 0;
       for (auto& v : voices) if (v.active()) voice(v, p, ext, bpm, osr, L, R);
@@ -150,11 +201,20 @@ private:
     double L = hbL.out(), R = hbR.out(), oL = 0, oR = 0, sL = 0, sR = 0;
     if (p[pFxSend]) { sL = L; sR = R; } else { oL = L; oR = R; }
     rack.process(p, bpm, sL, sR, oL, oR);
+    if (p[pFat]) {                                        // low-shelf weight and soft glue
+      const double f = p[pFat] / 127.0, c = 1.0 - std::exp(-2.0 * kPi * 160.0 / sr), gn = 1.0 + 2.2 * f;
+      double* o[2] = { &oL, &oR };
+      for (int ch = 0; ch < 2; ++ch) { low[ch] += c * (*o[ch] - low[ch]);
+        const double u = *o[ch] + 2.0 * f * low[ch]; *o[ch] = std::tanh(u * gn) / (1.0 + 1.1 * f); } }
     if (p[pValveOn]) { const double k = p[pTubeGain] / 127.0;
       oL = tube(tubeL, upL, downL, oL, k); oR = tube(tubeR, upR, downR, oR, k); }
+    if (p[pPump]) {                                       // tempo ducking, as if side-chained to a kick
+      const double x = std::min(1.0, (beat - std::floor(beat)) / 0.65), d = p[pPump] / 127.0;
+      pumpGain += 0.02 * ((1.0 - d * (1.0 - x * x * (3 - 2 * x))) - pumpGain); oL *= pumpGain; oR *= pumpGain; }
     oL *= sm[5]; oR *= sm[5];                             // master volume sits after the tubes
     if (!std::isfinite(oL) || !std::isfinite(oR)) { oL = oR = 0; rack.prepare_reset(); }
     outL = std::clamp(oL, -4.0, 4.0); outR = std::clamp(oR, -4.0, 4.0);
+    beat += bpm / 60.0 / sr;
   }
   double tube(TubeChannel& c, Halfband& up, Halfband& down, double x, double knob) {
     for (int i = 0; i < 2; ++i) { up.push(i == 0 ? 2.0 * x : 0.0); down.push(c.process(triode, up.out(), knob, 2.0 * sr)); }
@@ -165,35 +225,62 @@ private:
     double mod = v.lfo.tick(p[pModType], hz, osr) * p[pModDepth] / 63.0;
     lfoView = mod;
     const int dest = p[pModDest];
-    double e1 = sm[0], e2 = sm[1], cut = sm[2], semis = v.note - 69;
+    // GLIDE: legato notes only; time follows the tempo (CONFIRMED). Curve INFERRED.
+    const double gt = std::pow(p[pGlide] / 127.0, 2) * 2.0 * 60.0 / std::max(bpm, 20.0);
+    if (gt <= 0 || v.pitch < 0) v.pitch = v.note; else v.pitch += (v.note - v.pitch) * (1.0 - std::exp(-4.0 / (gt * osr)));
+    double e1 = sm[0], e2 = sm[1], cut = sm[2], semis = v.pitch - 69;
     if (dest == 0) semis += 24.0 * mod;
     if (dest == 3) e1 = std::clamp(e1 + 127.0 * mod, 0.0, 127.0);
     if (dest == 4) e2 = std::clamp(e2 + 127.0 * mod, -63.0, 127.0);
     if (dest == 5) cut += 127.0 * mod;
     OscIn in { p[pOscType], p[pWave], e1, e2, (int)std::lround(e1), (int)std::lround(e2),
-               440.0 * std::pow(2.0, semis / 12.0), osr, ext, &pcm };
-    double x = v.osc.render(in);
+               440.0 * std::pow(2.0, semis / 12.0), osr, ext, &pcm, p[pWidth] / 127.0 };
+    double x = v.osc.render(in), side = v.osc.side;
+    if (p[pSub]) { x += 0.8 * p[pSub] / 127.0 * sine(v.subPh); v.subPh = wrap(v.subPh + 0.5 * in.freq / osr); }
 
+    if (p[pMetal]) {        // inharmonic ring modulation into a short tuned resonator
+      const double m = p[pMetal] / 127.0, car = sine(v.metalPh);
+      v.metalPh = wrap(v.metalPh + in.freq * 2.756 / osr);
+      const double r = x * car * 1.6;
+      x = (1 - m) * x + m * (0.55 * r + 0.65 * v.ring.process(r, std::min(in.freq * 3.41, 9000.0), 0.82 * m, osr));
+    }
     const double decay = std::exp(-6.9 / (map::egSeconds(p[pEgTime]) * osr));
+    // Accent: harder steps open the filter, mostly at the start of the note
+    const double acc = p[pAccent] / 127.0 * std::clamp((v.vel - 0.68) / 0.32, -0.5, 1.0);
+    cut += acc * (14.0 + 40.0 * v.eg);
     cut += v.eg * p[pEgInt] / 63.0 * 127.0;
     v.eg *= decay;
     const double drive = sm[4] / 127.0, res = sm[3] / 127.0;
-    double pre = 1.0 + 14.0 * drive * drive;
-    double driven = drive > 0 ? std::tanh(x * pre) / std::tanh(std::max(1.0, pre * 0.7)) : x;
-    auto f = v.filt.process(driven, map::cutoffHz(cut), 2.0 * std::pow(1.0 - res, 1.5) + 0.015, osr, true);
-    double y;
-    switch (p[pFilterType]) { case 0: y = f.lp; break; case 1: y = f.hp; break;
-                              case 2: y = f.bp; break; default: y = 0.6 * (driven + f.bp); }
-    if (drive > 0) y = (1 - drive) * y + drive * std::tanh(y * (1.0 + 2.0 * drive));
+    const double pre = 1.0 + 14.0 * drive * drive, k = 2.0 * std::pow(1.0 - res, 1.5) + 0.015, fc = map::cutoffHz(cut);
+    auto shape = [&](double in0, Svf& f1, Svf& f2) {
+      const double driven = drive > 0 ? std::tanh(in0 * pre) / std::tanh(std::max(1.0, pre * 0.7)) : in0;
+      auto pick = [&](double x0, Svf& sv, double damping) { auto f = sv.process(x0, fc, damping, osr, true);
+        switch (p[pFilterType]) { case 0: return f.lp; case 1: return f.hp; case 2: return f.bp; default: return 0.6 * (x0 + f.bp); } };
+      double y = pick(driven, f1, k);
+      if (p[pSlope]) y = pick(y, f2, 1.6);                   // extra 12 dB stage (not on the EMX-1)
+      if (drive > 0) y = (1 - drive) * y + drive * std::tanh(y * (1.0 + 2.0 * drive));
+      return y;
+    };
+    double y = shape(x, v.filt, v.filt2), ys = p[pWidth] ? shape(side, v.filtS, v.filtS2) : 0.0;
+    if (p[pGrit]) {          // asymmetric clipping folding back on itself at high settings
+      const double k2 = p[pGrit] / 127.0, gn = 1.0 + 22.0 * k2 * k2;
+      double z = std::tanh(gn * y + 0.35 * k2) - std::tanh(0.35 * k2);
+      z = (1 - 0.6 * k2) * z + 0.6 * k2 * std::sin(2.6 * z * (1.0 + k2));
+      const double hp = z - v.dcX + 0.999 * v.dcY; v.dcX = z; v.dcY = hp;
+      y = (1 - k2) * y + k2 * 0.62 * hp; ys *= 1.0 + k2;
+    }
 
     if (p[pAmpEg]) v.ampEg *= decay; else v.ampEg = 1;
-    double target = v.gate ? v.ampEg : 0.0;
-    v.amp += (target - v.amp) * (1.0 - std::exp(-1.0 / (0.002 * osr)));
+    // Attack/Release are additions; at 0 the behaviour is the hardware-style 2 ms edge.
+    double target = v.gate ? v.ampEg : 0.0, t = 0.002;
+    if (v.gate && v.rising) { if (p[pAttack]) { t = 0.002 + 2.0 * std::pow(p[pAttack] / 127.0, 3); target = v.ampEg * 1.2; } if (v.amp >= 0.95 * v.ampEg || !p[pAttack]) v.rising = false; }
+    if (!v.gate && p[pRelease]) t = 0.002 + 1.5 * std::pow(p[pRelease] / 127.0, 3);
+    v.amp += (target - v.amp) * (1.0 - std::exp(-1.0 / (t * osr)));
     double g = v.amp * v.vel * sm[6] * 0.5;
     if (dest == 1) g *= std::clamp(1.0 + mod, 0.0, 2.0);
     double pan = p[pPan] / 63.0; if (dest == 2) pan = std::clamp(pan + mod, -1.0, 1.0);
     double a = (pan + 1.0) * kPi * 0.25;
-    L += y * g * std::cos(a) * 1.414; R += y * g * std::sin(a) * 1.414;
+    L += (y + ys) * g * std::cos(a) * 1.414; R += (y - ys) * g * std::sin(a) * 1.414;
   }
 };
 }

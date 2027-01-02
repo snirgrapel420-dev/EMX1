@@ -85,7 +85,7 @@ struct Svf { // TPT state variable filter
   void reset() { a = b = 0; }
 };
 
-struct OscIn { int type, wave; double e1, e2; int e1i, e2i; double freq, sr, ext; const PcmBank* pcm; };
+struct OscIn { int type, wave; double e1, e2; int e1i, e2i; double freq, sr, ext; const PcmBank* pcm; double width = 0; };
 
 class Oscillator {
 public:
@@ -106,7 +106,10 @@ public:
     for (int i = 0; i < 6; ++i) ph[i] = 0.0;
     pcmPos = 0; comb.reset(); f1.reset(); f2.reset(); held = 0; holdPhase = 1.0; prev = 0;
   }
+  void spreadPhases() { for (int i = 0; i < 6; ++i) ph[i] = wrap(i * 0.381966); } // fixed, not random
+  double side = 0;                                    // L-R part for unison and chord
   double render(const OscIn& in) {
+    side = 0;
     switch (in.type) {
       case 0: return waveForm(in);  case 1: return dual(in);      case 2: return chordOsc(in);
       case 3: return unison(in);    case 4: return ringMod(in);   case 5: return sync(in);
@@ -140,9 +143,9 @@ private:
   }
   double chordOsc(const OscIn& in) {
     int n[4]; voicing(chord(in.e1i * kChordCount / 128), std::clamp(in.e2i, -3, 3), n);
-    double s = 0;
+    double s = 0; static const double pos[4] = {-0.5, 0.5, -1.0, 1.0};
     for (int i = 0; i < 4; ++i) { double f = detuned(in.freq, n[i]);
-      s += basic(std::clamp(in.wave, 0, 3), step(i, f, in.sr), f / in.sr, rng); }
+      const double y = basic(std::clamp(in.wave, 0, 3), step(i, f, in.sr), f / in.sr, rng); s += y; side += 0.3 * in.width * pos[i] * y; }
     return 0.3 * s;
   }
   double unison(const OscIn& in) {
@@ -152,7 +155,9 @@ private:
     for (int i = 0; i < count; ++i) {
       double semi = spread[i] * cents / 100.0 + (i == 0 ? map::pitchOffsetSemis(in.e2) : 0.0);
       double f = detuned(in.freq, semi);
-      s += basic(shape, step(i, f, in.sr), f / in.sr, rng);
+      static const double pos[6] = {0.0, -1.0, 1.0, -0.6, 0.6, 0.25};
+      const double y = basic(shape, step(i, f, in.sr), f / in.sr, rng); s += y;
+      side += 0.6 / std::sqrt((double)count) * in.width * pos[i] * y;
     }
     return s / std::sqrt((double)count) * 0.6;
   }

@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 17)
 enable_testing()
 add_executable(emx_tests tests/tests.cpp)
 add_test(NAME dsp COMMAND emx_tests)
+add_executable(emx_music_tests tests/music_tests.cpp)
+add_test(NAME music COMMAND emx_music_tests)
 
 option(EMX_PLUGIN "Build the VST3 plugin" ON)
 if(EMX_PLUGIN)

@@ -2,6 +2,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include "../dsp/Engine.h"
+#include "../dsp/Presets.h"
 #include <atomic>
 #include <memory>
 using namespace emx;
@@ -53,6 +54,42 @@ public:
   static constexpr int kScope = 2048;
   std::array<std::atomic<float>, kScope> scope {}; std::atomic<int> scopePos { 0 };
   std::atomic<float> lfoValue { 0 };
+  // pattern: edited on the message thread, copied by the audio thread without blocking
+  juce::SpinLock patternLock; Pattern shared; std::atomic<bool> patternDirty { true };
+  std::atomic<int> playStep { -1 }; int role = gen::Lead, preset = -1;
+  Pattern getPattern() { const juce::SpinLock::ScopedLockType l(patternLock); return shared; }
+  void setPattern(const Pattern& p) { { const juce::SpinLock::ScopedLockType l(patternLock); shared = p; } patternDirty = true; }
+  void applyPreset(int i) {
+    const auto& pr = factoryPresets()[(size_t)i]; const Patch patch = presetPatch(pr);
+    for (int id = 0; id < kNumParams; ++id) {
+      if (id == pSeqOn || id == pSeqMode || id == pSeqRoot || id == pSeqScale || id == pKeyLock || id == pOutLevel) continue;
+      if (auto* q = state.getParameter(kParams[id].id)) q->setValueNotifyingHost(q->convertTo0to1((float)patch[id]));
+    }
+    preset = i; role = pr.role;
+  }
+  juce::String patternText() { const Pattern p = getPattern(); juce::String t; t << p.length;
+    for (int i = 0; i < p.length; ++i) { const Step& x = p.step[i]; t << " " << (int)x.n << " " << (int)x.vel << " " << (int)x.dur << " " << (int)x.slide;
+      for (int k = 0; k < 4; ++k) t << " " << (int)x.note[k]; }
+    return t; }
+  void readPattern(const juce::String& text) {
+    auto t = juce::StringArray::fromTokens(text, " ", ""); if (t.isEmpty()) return;
+    Pattern p; p.length = juce::jlimit(1, Pattern::kMax, t[0].getIntValue()); if (t.size() < 1 + p.length * 8) return;
+    for (int i = 0; i < p.length; ++i) { Step& x = p.step[i]; int at = 1 + i * 8;
+      x.n = (uint8_t)juce::jlimit(0, 4, t[at].getIntValue()); x.vel = (uint8_t)juce::jlimit(1, 127, t[at+1].getIntValue());
+      x.dur = (uint16_t)juce::jlimit(1, 1600, t[at+2].getIntValue()); x.slide = t[at+3].getIntValue() != 0;
+      for (int k = 0; k < 4; ++k) x.note[k] = (int8_t)juce::jlimit(0, 127, t[at+4+k].getIntValue()); }
+    setPattern(p);
+  }
+  bool exportMidi(const juce::File& f) {
+    const Pattern p = getPattern(); juce::MidiMessageSequence seq; const int tq = 960;
+    for (int i = 0; i < p.length; ++i) { const Step& x = p.step[i];
+      for (int k = 0; k < x.n; ++k) { const double on = i * tq / 4.0;
+        seq.addEvent(juce::MidiMessage::noteOn(1, x.note[k], (juce::uint8)x.vel), on);
+        seq.addEvent(juce::MidiMessage::noteOff(1, x.note[k]), on + x.dur / 100.0 * tq / 4.0); } }
+    seq.updateMatchedPairs();
+    juce::MidiFile m; m.setTicksPerQuarterNote(tq); m.addTrack(seq);
+    f.deleteFile(); juce::FileOutputStream os(f); return os.openedOk() && m.writeTo(os);
+  }
 
   static juce::AudioProcessorValueTreeState::ParameterLayout layout() {
     juce::AudioProcessorValueTreeState::ParameterLayout l;
@@ -64,6 +101,7 @@ public:
                    state(*this, nullptr, "EMX", layout()) {
     for (int i = 0; i < kNumParams; ++i) raw[i] = state.getRawParameterValue(kParams[i].id);
     for (auto& c : ccMap) c = -1;
+    shared = gen::generate(gen::Lead, 6, 2, 4, 1);
   }
   const juce::String getName() const override { return "EMX Recon"; }
   bool isBusesLayoutSupported(const BusesLayout& l) const override {
@@ -76,8 +114,12 @@ public:
   void processBlock(juce::AudioBuffer<float>& buf, juce::MidiBuffer& midi) override {
     juce::ScopedNoDenormals nd;
     for (int i = 0; i < kNumParams; ++i) engine->patch[i] = juce::roundToInt(raw[i]->load());
-    double bpm = 120.0;
-    if (auto* ph = getPlayHead()) if (auto pos = ph->getPosition()) if (auto b = pos->getBpm()) bpm = *b;
+    double bpm = 138.0, ppq = 0.0; bool playing = false;
+    if (auto* ph = getPlayHead()) if (auto pos = ph->getPosition()) {
+      if (auto b = pos->getBpm()) bpm = *b;
+      if (auto q = pos->getPpqPosition()) { ppq = *q; playing = pos->getIsPlaying(); } }
+    engine->setTransport(playing, ppq);
+    if (patternDirty.load()) { const juce::SpinLock::ScopedTryLockType l(patternLock); if (l.isLocked()) { engine->pattern = shared; patternDirty = false; } }
     const int n = buf.getNumSamples(), ins = getTotalNumInputChannels();
     if (buf.getNumChannels() < 2) return;
     float* L = buf.getWritePointer(0); float* R = buf.getWritePointer(1);
@@ -88,8 +130,8 @@ public:
     for (const auto meta : midi) {
       renderTo(juce::jlimit(0, n, meta.samplePosition));
       const auto m = meta.getMessage();
-      if (m.isNoteOn()) engine->noteOn(m.getNoteNumber(), m.getFloatVelocity());
-      else if (m.isNoteOff()) engine->noteOff(m.getNoteNumber());
+      if (m.isNoteOn()) engine->keyOn(m.getNoteNumber(), m.getFloatVelocity());
+      else if (m.isNoteOff()) engine->keyOff(m.getNoteNumber());
       else if (m.isAllNotesOff() || m.isAllSoundOff()) engine->allNotesOff();
       else if (m.isController()) {
         const int cc = m.getControllerNumber();
@@ -102,7 +144,7 @@ public:
     renderTo(n);
     int w = scopePos.load();
     for (int i = 0; i < n; ++i) { scope[(size_t)w] = 0.5f * (L[i] + R[i]); w = (w + 1) % kScope; }
-    scopePos = w; lfoValue = (float)engine->lastLfo();
+    scopePos = w; playStep = engine->currentStep(); lfoValue = (float)engine->lastLfo();
   }
   // Load a WAV over one of the 76 PCM slots. Call from the message thread.
   bool loadPcm(int slot, const juce::File& f) {
@@ -121,11 +163,15 @@ public:
   juce::ValueTree snapshot() {
     auto t = state.copyState(); juce::String cc;
     for (auto& c : ccMap) cc << c.load() << " ";
-    t.setProperty("cc", cc, nullptr); return t;
+    t.setProperty("cc", cc, nullptr); t.setProperty("pattern", patternText(), nullptr);
+    t.setProperty("role", role, nullptr); t.setProperty("preset", preset, nullptr); return t;
   }
   void restore(const juce::ValueTree& t) {
     if (!t.isValid() || !t.hasType(state.state.getType())) return;
     state.replaceState(t);
+    readPattern(t.getProperty("pattern").toString());
+    role = juce::jlimit(0, gen::kRoles - 1, (int)t.getProperty("role", gen::Lead));
+    preset = juce::jlimit(-1, (int)factoryPresets().size() - 1, (int)t.getProperty("preset", -1));
     auto cc = juce::StringArray::fromTokens(t.getProperty("cc").toString(), " ", "");
     for (int i = 0; i < 128 && i < cc.size(); ++i) ccMap[(size_t)i] = juce::jlimit(-1, kNumParams - 1, cc[i].getIntValue());
     for (int s = 0; s < 76; ++s) { auto path = t.getProperty("pcm" + juce::String(s)).toString();
@@ -309,7 +355,7 @@ struct Panel : juce::Component {
     add(pFilterType, C::Menu, "TYPE", {390,200,86,50}, {"LPF","HPF","BPF","BPF+"});
     add(pCutoff, C::Knob, "CUTOFF", {480,172,106,124}); add(pReso, C::Knob, "RESONANCE", {588,184,80,106});
     add(pEgInt, C::Knob, "EG INT", {668,184,80,106}); add(pDrive, C::Knob, "DRIVE", {746,184,80,106});
-    add(pEgTime, C::Knob, "EG TIME", {846,174,78,94}); add(pLevel, C::Knob, "LEVEL", {924,174,78,94}); add(pPan, C::Knob, "PAN", {1002,174,78,94});
+    add(pEgTime, C::Knob, "EG TIME", {844,174,62,94}); add(pLevel, C::Knob, "LEVEL", {905,174,62,94}); add(pPan, C::Knob, "PAN", {966,174,62,94}); add(pGlide, C::Knob, "GLIDE", {1026,174,62,94});
     add(pAmpEg, C::Switch, "AMP DECAY", {850,268,226,30});
     add(pModType, C::Menu, "TYPE", {24,358,110,50}, {"Saw","Square","Triangle","S&H","EG"});
     add(pModDest, C::Menu, "DESTINATION", {142,358,140,50}, {"Pitch","Amp","Pan","OSC Edit 1","OSC Edit 2","Cutoff"});
@@ -409,17 +455,146 @@ struct Panel : juce::Component {
   }
 };
 
+// ---------------------------------------------------------------- sequencer page
+struct StepGrid : juce::Component {
+  EmxProcessor& proc; int bar = 0;
+  explicit StepGrid(EmxProcessor& p) : proc(p) {}
+  int param(int id) const { return (int)proc.raw[id]->load(); }
+  std::vector<int> rows() const {                       // high to low: scale notes around the pattern
+    const Pattern p = proc.getPattern(); int lo = 127, hi = 0;
+    for (int i = 0; i < p.length; ++i) for (int k = 0; k < p.step[i].n; ++k) { lo = std::min<int>(lo, p.step[i].note[k]); hi = std::max<int>(hi, p.step[i].note[k]); }
+    if (hi < lo) { lo = 57; hi = 69; }
+    hi = std::max(hi, lo + 14);
+    std::vector<int> r;
+    for (int n = hi; n >= lo; --n) {
+      bool used = false; for (int i = 0; i < p.length; ++i) for (int k = 0; k < p.step[i].n; ++k) used = used || p.step[i].note[k] == n;
+      if (used || scale::contains(n, param(pSeqRoot), param(pSeqScale))) r.push_back(n);
+    }
+    return r;
+  }
+  static constexpr int kLabel = 44;
+  void paint(juce::Graphics& g) override {
+    const Pattern p = proc.getPattern(); const auto r = rows();
+    const float cw = (getWidth() - kLabel) / 16.0f, ch = getHeight() / (float)r.size();
+    const int playing = proc.playStep.load();
+    g.fillAll(ui::well);
+    for (size_t y = 0; y < r.size(); ++y) {
+      const bool isRoot = ((r[y] - param(pSeqRoot)) % 12 + 12) % 12 == 0;
+      if (isRoot) { g.setColour(ui::amber.withAlpha(0.10f)); g.fillRect(0.0f, y * ch, (float)getWidth(), ch); }
+      g.setColour(isRoot ? ui::amber : ui::silver.withAlpha(0.7f)); g.setFont(ui::font(std::min(12.0f, ch), true));
+      g.drawText(juce::MidiMessage::getMidiNoteName(r[y], true, true, 4), 2, (int)(y * ch), kLabel - 4, (int)std::ceil(ch), juce::Justification::centredRight);
+    }
+    for (int x = 0; x <= 16; ++x) { g.setColour(ui::silver.withAlpha(x % 4 == 0 ? 0.35f : 0.12f)); g.drawVerticalLine((int)(kLabel + x * cw), 0.0f, (float)getHeight()); }
+    for (size_t y = 0; y <= r.size(); ++y) { g.setColour(ui::silver.withAlpha(0.08f)); g.drawHorizontalLine((int)(y * ch), (float)kLabel, (float)getWidth()); }
+    if (playing >= 0 && playing / 16 == bar) { g.setColour(juce::Colours::white.withAlpha(0.14f)); g.fillRect(kLabel + (playing % 16) * cw, 0.0f, cw, (float)getHeight()); }
+    for (int x = 0; x < 16; ++x) { const int i = bar * 16 + x; if (i >= p.length) break; const Step& s = p.step[i];
+      for (int k = 0; k < s.n; ++k) { const auto it = std::find(r.begin(), r.end(), (int)s.note[k]); if (it == r.end()) continue;
+        const float w = std::min(s.dur / 100.0f, 16.0f - x) * cw;
+        g.setColour((s.slide ? ui::red : ui::amber).withAlpha(0.45f + 0.55f * s.vel / 127.0f));
+        g.fillRoundedRectangle(kLabel + x * cw + 1, (float)(it - r.begin()) * ch + 1, std::max(4.0f, w - 2), ch - 2, 2.5f); } }
+    if (bar * 16 >= p.length) { g.setColour(ui::silver); g.setFont(ui::font(15.0f)); g.drawText("This bar is outside the pattern. Pick more BARS and press GENERATE.", getLocalBounds(), juce::Justification::centred); }
+  }
+  // click: add or remove a note. right-click: slide into the next note
+  void mouseDown(const juce::MouseEvent& e) override {
+    if (e.x < kLabel) return;
+    Pattern p = proc.getPattern(); const auto r = rows();
+    const int x = juce::jlimit(0, 15, (int)((e.x - kLabel) / ((getWidth() - kLabel) / 16.0f))), y = juce::jlimit(0, (int)r.size() - 1, (int)(e.y / (getHeight() / (float)r.size())));
+    const int i = bar * 16 + x; if (i >= p.length) return; Step& s = p.step[i];
+    if (e.mods.isPopupMenu()) { s.slide = !s.slide; s.dur = s.slide ? 110 : 60; }
+    else {
+      int found = -1; for (int k = 0; k < s.n; ++k) if (s.note[k] == r[(size_t)y]) found = k;
+      if (found >= 0) { for (int k = found; k < s.n - 1; ++k) s.note[k] = s.note[k+1]; --s.n; }
+      else if (param(pVoices) > 1 && s.n < 4) s.note[s.n++] = (int8_t)r[(size_t)y];
+      else gen::put(s, r[(size_t)y], 100, 60);
+    }
+    proc.setPattern(p); repaint();
+  }
+};
+
+struct SeqPage : juce::Component {
+  EmxProcessor& proc; std::vector<std::unique_ptr<Control>> c; StepGrid grid;
+  juce::ComboBox role, bars; juce::TextButton generate { "GENERATE" }, clear { "CLEAR" }, exportMidi { "EXPORT MIDI" }, barButton[4];
+  std::unique_ptr<juce::FileChooser> chooser; juce::Random rnd;
+  void add(int id, Control::Kind k, const char* label, juce::Rectangle<int> r, juce::StringArray items = {}) {
+    c.push_back(std::make_unique<Control>(proc, id, k, label, items)); c.back()->setBounds(r); addAndMakeVisible(*c.back()); }
+  void set(int id, int v) { if (auto* q = proc.state.getParameter(kParams[id].id)) q->setValueNotifyingHost(q->convertTo0to1((float)v)); }
+  SeqPage(EmxProcessor& p) : proc(p), grid(p) {
+    using C = Control; setOpaque(true);
+    add(pSeqOn, C::Switch, "SEQUENCER", {16,12,110,50});
+    add(pSeqMode, C::Menu, "RUN", {136,12,170,50}, {"While key held","Follow DAW","Free run"});
+    add(pSeqRoot, C::Menu, "ROOT", {316,12,80,50}, {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"});
+    juce::StringArray scales; for (int i = 0; i < scale::kCount; ++i) scales.add(scale::name(i));
+    add(pSeqScale, C::Menu, "SCALE", {406,12,170,50}, scales);
+    add(pKeyLock, C::Switch, "LOCK TO SCALE", {586,12,130,50});
+    for (int i = 0; i < gen::kRoles; ++i) role.addItem(gen::name(i), i + 1);
+    for (int i : {1, 2, 4}) bars.addItem(juce::String(i) + (i == 1 ? " bar" : " bars"), i);
+    role.setSelectedId(proc.role + 1, juce::dontSendNotification); bars.setSelectedId(4, juce::dontSendNotification);
+    role.setBounds(16,72,190,30); bars.setBounds(214,72,90,30); generate.setBounds(314,72,130,30); clear.setBounds(452,72,80,30); exportMidi.setBounds(540,72,120,30);
+    for (auto* x : std::initializer_list<juce::Component*>{&role, &bars, &generate, &clear, &exportMidi}) addAndMakeVisible(x);
+    generate.setColour(juce::TextButton::buttonColourId, juce::Colour(0xffa03a22));
+    for (int i = 0; i < 4; ++i) { auto& b = barButton[i]; b.setButtonText("BAR " + juce::String(i + 1)); b.setBounds(734 + i * 88, 72, 82, 30);
+      b.setClickingTogglesState(true); b.setRadioGroupId(7); b.setColour(juce::TextButton::buttonOnColourId, ui::amber); b.setColour(juce::TextButton::textColourOnId, ui::well);
+      b.onClick = [this, i] { grid.bar = i; grid.repaint(); }; addAndMakeVisible(b); }
+    barButton[0].setToggleState(true, juce::dontSendNotification);
+    grid.setBounds(16,110,1068,436); addAndMakeVisible(grid);
+    const int ids[11] = {pGrit, pMetal, pFat, pAccent, pAttack, pRelease, pGlide, pWidth, pSub, pPump, pSlope};
+    const char* labels[10] = {"GRIT","METAL","FAT","ACCENT","ATTACK","RELEASE","GLIDE","WIDTH","SUB OSC","PUMP"};
+    for (int i = 0; i < 10; ++i) add(ids[i], C::Knob, labels[i], {18 + i * 96, 574, 94, 100});
+    add(pSlope, C::Switch, "24 dB", {990,600,86,50});
+    role.onChange = [this] { proc.role = role.getSelectedId() - 1; };
+    generate.onClick = [this] { proc.role = role.getSelectedId() - 1;
+      proc.setPattern(gen::generate(proc.role, (int)proc.raw[pSeqRoot]->load(), (int)proc.raw[pSeqScale]->load(), bars.getSelectedId(), (uint32_t)rnd.nextInt()));
+      if (proc.role == gen::Pad && proc.raw[pVoices]->load() < 4) set(pVoices, 8);   // chords need polyphony
+      grid.repaint(); };
+    clear.onClick = [this] { Pattern e; e.length = 16 * bars.getSelectedId(); proc.setPattern(e); grid.repaint(); };
+    exportMidi.onClick = [this] { chooser = std::make_unique<juce::FileChooser>("Export pattern", juce::File(), "*.mid");
+      chooser->launchAsync(juce::FileBrowserComponent::saveMode, [this](const juce::FileChooser& fc) {
+        auto f = fc.getResult(); if (f != juce::File()) proc.exportMidi(f.withFileExtension("mid")); }); };
+  }
+  void tick() { for (auto& x : c) if (x->kind != Control::Knob && !x->box.isPopupActive()) x->sync();
+    if (!role.isPopupActive()) role.setSelectedId(proc.role + 1, juce::dontSendNotification); grid.repaint(); }
+  void paint(juce::Graphics& g) override {
+    g.fillAll(ui::blueBot);
+    g.setColour(juce::Colours::black.withAlpha(0.22f)); g.fillRoundedRectangle(12, 552, 1076, 124, 8);
+    g.setColour(ui::amber); g.setFont(ui::font(14.0f, true)); g.drawText("DARK / TRANCE EXTRAS (not on the EMX-1, except Glide)", 22, 554, 420, 18, juce::Justification::left);
+    g.setColour(ui::silver); g.setFont(ui::font(12.0f)); g.drawText("Click: note. Right-click: slide. Held key transposes, C4 = as written.", 734, 18, 356, 40, juce::Justification::centredLeft);
+  }
+};
+
 class EmxEditor : public juce::AudioProcessorEditor, juce::Timer {
-  ui::Look look; Panel panel; juce::TooltipWindow tips { this, 400 };
-  void timerCallback() override { panel.tick(); }
+  static constexpr int kW = 1100, kH = 814;
+  ui::Look look; juce::Component root; Panel panel; SeqPage seq;
+  juce::ComboBox presets; juce::TextButton prev { "<" }, next { ">" }, tabSound { "SOUND" }, tabSeq { "SEQUENCER + TRANCE" };
+  juce::TooltipWindow tips { this, 400 }; EmxProcessor& proc;
+  void timerCallback() override { panel.tick(); seq.tick(); if (!presets.isPopupActive()) presets.setSelectedId(proc.preset + 1, juce::dontSendNotification); }
+  void choose(int i) { const int n = (int)factoryPresets().size(); proc.applyPreset((i % n + n) % n); timerCallback(); }
+  struct Back : juce::Component { void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff0b1220)); } } back;
 public:
-  EmxEditor(EmxProcessor& p) : AudioProcessorEditor(p), panel(p) {
-    setLookAndFeel(&look); addAndMakeVisible(panel);
-    setResizable(true, true); setResizeLimits(825, 578, 1650, 1155); getConstrainer()->setFixedAspectRatio(1100.0 / 770.0);
-    setSize(1100, 770); startTimerHz(25);
+  EmxEditor(EmxProcessor& p) : AudioProcessorEditor(p), panel(p), seq(p), proc(p) {
+    setLookAndFeel(&look); addAndMakeVisible(root); root.setBounds(0, 0, kW, kH);
+    back.setBounds(0, 0, kW, 44); root.addAndMakeVisible(back);
+    panel.setBounds(0, 44, 1100, 770); root.addAndMakeVisible(panel);
+    seq.setBounds(0, 134, 1100, 680); root.addChildComponent(seq);
+    juce::String last;
+    const auto& bank = factoryPresets();
+    for (int i = 0; i < (int)bank.size(); ++i) { const juce::String name = bank[(size_t)i].name, cat = name.upToFirstOccurrenceOf(" ", false, false);
+      if (cat != last) { last = cat; presets.addSectionHeading(cat == "DK" ? "DARK / PSY" : cat == "LD" ? "LEADS" : cat == "BS" ? "BASSES" : cat == "PL" ? "PLUCKS" : cat == "AR" ? "ARPS" : cat == "PD" ? "PADS" : cat == "TX" ? "TEXTURES" : "FX / INIT"); }
+      presets.addItem(name, i + 1); }
+    presets.setTextWhenNothingSelected("Factory presets"); presets.setBounds(60, 7, 320, 30); prev.setBounds(16, 7, 40, 30); next.setBounds(384, 7, 40, 30);
+    presets.onChange = [this] { if (presets.getSelectedId() > 0 && presets.getSelectedId() - 1 != proc.preset) choose(presets.getSelectedId() - 1); };
+    prev.onClick = [this] { choose(proc.preset - 1); }; next.onClick = [this] { choose(proc.preset + 1); };
+    tabSound.setBounds(726, 7, 160, 30); tabSeq.setBounds(894, 7, 190, 30);
+    for (auto* b : {&tabSound, &tabSeq}) { b->setClickingTogglesState(true); b->setRadioGroupId(9);
+      b->setColour(juce::TextButton::buttonOnColourId, ui::amber); b->setColour(juce::TextButton::textColourOnId, ui::well); }
+    tabSound.setToggleState(true, juce::dontSendNotification);
+    tabSound.onClick = [this] { seq.setVisible(false); }; tabSeq.onClick = [this] { seq.setVisible(true); seq.toFront(false); };
+    for (auto* x : std::initializer_list<juce::Component*>{&presets, &prev, &next, &tabSound, &tabSeq}) root.addAndMakeVisible(x);
+    setResizable(true, true); setResizeLimits(825, 611, 1650, 1221); getConstrainer()->setFixedAspectRatio((double)kW / kH);
+    setSize(kW, kH); timerCallback(); startTimerHz(25);
   }
   ~EmxEditor() override { setLookAndFeel(nullptr); }
-  void resized() override { panel.setTransform(juce::AffineTransform::scale(getWidth() / 1100.0f)); }
+  void showSequencer() { tabSeq.setToggleState(true, juce::sendNotification); seq.setVisible(true); seq.toFront(false); }
+  void resized() override { root.setTransform(juce::AffineTransform::scale(getWidth() / (float)kW)); }
 };
 juce::AudioProcessorEditor* EmxProcessor::createEditor() { return new EmxEditor(*this); }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new EmxProcessor(); }
